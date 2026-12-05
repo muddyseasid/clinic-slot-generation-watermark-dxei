@@ -18,6 +18,7 @@ from clinic_slot_index.stale_slot_reaper.reaper_engine import (
     build_compaction_plan,
     validate_reaper_request,
 )
+from clinic_slot_index.stream_seq_guard.service import StreamSeqGuardService
 
 
 class StaleSlotReaperService:
@@ -29,11 +30,13 @@ class StaleSlotReaperService:
         shard_service: DeviceShardIndexService,
         gen_switcher: SlotGenerationSwitcherService,
         config: ClinicShardConfig | None = None,
+        stream_guard: StreamSeqGuardService | None = None,
     ) -> None:
         self.db = db
         self.shard_service = shard_service
         self.gen_switcher = gen_switcher
         self.config = config or load_shard_config()
+        self.stream_guard = stream_guard
 
     def dry_run_scan(self, req: ReaperRequest) -> CompactionPlan:
         """Inspect expired and tombstoned slots on active generation without writing."""
@@ -101,6 +104,14 @@ class StaleSlotReaperService:
             reaped_extra_count=purged_count,
         )
         target_gen = receipt.active_generation_id
+        self._record_reap_watermarks(
+            next_slots=next_slots,
+            plan=plan,
+            req=req,
+            target_gen=target_gen,
+        )
+        if self.stream_guard is not None:
+            self.stream_guard.prune_terminal_watermarks()
         sigs_after = self.shard_service.list_shard_signatures(target_gen)
         reaped_ids = tuple(sorted(set(plan.newly_expired_ids) | (
             set(plan.existing_tombstone_ids) if req.purge_tombstones else set()
@@ -118,4 +129,34 @@ class StaleSlotReaperService:
             shard_count_after=len(sigs_after),
             posting_count_before=posting_count_before,
             posting_count_after=sum(sig.posting_count for sig in sigs_after),
+        )
+
+    def _record_reap_watermarks(
+        self,
+        next_slots,
+        plan: CompactionPlan,
+        req: ReaperRequest,
+        target_gen: str,
+    ) -> None:
+        """Retain terminal watermarks for slots expired or purged by this compaction."""
+        if self.stream_guard is None:
+            return
+        del next_slots  # purged rows are absent here; seq is read from the source generation
+        dead_ids = set(plan.newly_expired_ids)
+        if req.purge_tombstones:
+            dead_ids.update(plan.existing_tombstone_ids)
+        if not dead_ids:
+            return
+        source_slots = self.shard_service.load_generation_slots(
+            plan.source_generation_id,
+            include_inactive=True,
+        )
+        dead_slots = [slot for slot in source_slots if slot.slot_id in dead_ids]
+        self.stream_guard.record_terminal_slots(
+            dead_slots=dead_slots,
+            terminal_reason=(
+                f"REAP:{req.cutoff_date}:{req.cutoff_minute}:purge={req.purge_tombstones}"
+            ),
+            source_batch_id=f"reap-{req.cutoff_date}-{req.cutoff_minute:04d}",
+            generation_id=target_gen,
         )

@@ -161,6 +161,7 @@ class FeedBatchPayload:
     source_system: str
     service_date: str
     events: tuple[dict[str, Any], ...]
+    emitted_at: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -173,6 +174,10 @@ class FeedValidationResult:
     deleted_slot_ids: tuple[str, ...]
     superseded_event_ids: tuple[str, ...]
     rejected_records: tuple[RejectedFeedRecord, ...]
+    zombie_blocked_records: tuple[RejectedFeedRecord, ...] = ()
+    stale_batch: bool = False
+    stale_reason: str | None = None
+    batch_age_seconds: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -182,6 +187,11 @@ class FeedValidationResult:
             "deleted_slot_ids": list(self.deleted_slot_ids),
             "superseded_event_ids": list(self.superseded_event_ids),
             "rejected_count": len(self.rejected_records),
+            "zombie_blocked_count": len(self.zombie_blocked_records),
+            "zombie_blocked_records": [item.to_dict() for item in self.zombie_blocked_records],
+            "stale_batch": self.stale_batch,
+            "stale_reason": self.stale_reason,
+            "batch_age_seconds": self.batch_age_seconds,
             "accepted_slots": [item.to_dict() for item in self.accepted_slots],
             "rejected_records": [item.to_dict() for item in self.rejected_records],
         }

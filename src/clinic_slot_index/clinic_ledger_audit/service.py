@@ -12,8 +12,11 @@ from clinic_slot_index.clinic_ledger_audit.contracts import (
 from clinic_slot_index.clinic_ledger_audit.ledger_auditor import (
     collect_snapshot_payload,
     compute_conservation_summary,
+    count_stream_high_watermarks,
+    count_terminal_watermarks,
     detect_active_overlaps,
     detect_ghost_postings,
+    detect_zombie_revivals,
     trace_generation_lineage,
     verify_generation_digest,
 )
@@ -24,6 +27,7 @@ from clinic_slot_index.core.slot_wal_db import (
     utc_now_iso,
 )
 from clinic_slot_index.slot_gen_switcher.service import SlotGenerationSwitcherService
+from clinic_slot_index.stream_seq_guard.service import StreamSeqGuardService
 
 
 class ClinicLedgerAuditService:
@@ -33,9 +37,11 @@ class ClinicLedgerAuditService:
         self,
         db: SlotWalDatabase,
         gen_switcher: SlotGenerationSwitcherService,
+        stream_guard: StreamSeqGuardService | None = None,
     ) -> None:
         self.db = db
         self.gen_switcher = gen_switcher
+        self.stream_guard = stream_guard
 
     def run_audit(self, generation_id: str | None = None) -> LedgerAuditReport:
         """Execute full conservation, ghost-slot, overlap, and lineage audit."""
@@ -63,6 +69,22 @@ class ClinicLedgerAuditService:
                         affected_ids=tuple(ghost_slots),
                     )
                 )
+            zombie_rows = detect_zombie_revivals(conn, target_gen_id)
+            zombie_slots = tuple(row[0] for row in zombie_rows)
+            if zombie_rows:
+                findings.append(
+                    AuditFinding(
+                        check_code="ZOMBIE_SLOT_REVIVED",
+                        severity="ERROR",
+                        message=(
+                            "Found active slots resurrected at or below their terminal "
+                            f"sequence watermark: {list(zombie_slots)}"
+                        ),
+                        affected_ids=zombie_slots,
+                    )
+                )
+            terminal_watermark_count = count_terminal_watermarks(conn)
+            stream_high_watermark_count = count_stream_high_watermarks(conn)
             overlaps = detect_active_overlaps(conn, target_gen_id)
             if overlaps:
                 findings.append(
@@ -93,6 +115,9 @@ class ClinicLedgerAuditService:
             "lineage_chain": lineage_chain,
             "conservation": conservation.to_dict(),
             "ghost_slot_ids": ghost_slots,
+            "zombie_slot_ids": list(zombie_slots),
+            "terminal_watermark_count": terminal_watermark_count,
+            "stream_high_watermark_count": stream_high_watermark_count,
             "overlap_pairs": overlaps,
             "digest_verified": digest_ok,
             "passed": passed,
@@ -110,6 +135,9 @@ class ClinicLedgerAuditService:
             findings=tuple(findings),
             report_digest=stable_sha256(digest_body),
             audited_at=audited_at,
+            zombie_slot_ids=zombie_slots,
+            terminal_watermark_count=terminal_watermark_count,
+            stream_high_watermark_count=stream_high_watermark_count,
         )
 
     def export_release_snapshot(

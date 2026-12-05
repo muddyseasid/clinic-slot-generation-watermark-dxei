@@ -11,15 +11,17 @@ from pathlib import Path
 from typing import Any, Sequence
 from urllib.parse import urlparse
 
-from clinic_slot_index.cli import ClinicIndexRuntime, build_runtime
+from clinic_slot_index.cli import ClinicIndexRuntime, build_runtime, publish_feed_with_guards
 from clinic_slot_index.core.slot_wal_db import load_shard_config
 from clinic_slot_index.exam_query_planner.contracts import SlotQueryRequest
 from clinic_slot_index.outage_revoke_ctrl.contracts import OutageRevocationRequest
+from clinic_slot_index.schedule_feed_parser.interval_validator import parse_raw_events
 from clinic_slot_index.slot_gen_switcher.contracts import (
     GenerationConflictError,
     GenerationNotFoundError,
 )
 from clinic_slot_index.stale_slot_reaper.contracts import ReaperRequest
+from clinic_slot_index.stream_seq_guard import StaleFeedError
 
 API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness and WAL mode check"},
@@ -105,6 +107,11 @@ class ClinicSlotRequestHandler(BaseHTTPRequestHandler):
                         "generation": meta.to_dict(),
                         "shard_signatures": [sig.to_dict() for sig in sigs],
                         "cache_stats": rt.shard_index.cache_stats().to_dict(),
+                        "watermark_stats": {
+                            "terminal_watermarks": len(rt.stream_guard.load_terminal_watermarks()),
+                            "max_slot_watermarks": rt.config.max_slot_watermarks,
+                            "stale_feed_tolerance_seconds": rt.config.stale_feed_tolerance_seconds,
+                        },
                     },
                 )
                 return
@@ -129,10 +136,19 @@ class ClinicSlotRequestHandler(BaseHTTPRequestHandler):
                     include_inactive=True,
                 )
                 existing_seq = {slot.slot_id: slot.event_seq for slot in baseline}
+                parsed_events, _ = parse_raw_events(payload.events)
+                max_seq = max((evt.event_seq for evt in parsed_events), default=None)
+                verdict = rt.stream_guard.build_staleness_verdict(
+                    source_system=payload.source_system,
+                    emitted_at_raw=payload.emitted_at,
+                    max_incoming_event_seq=max_seq,
+                )
                 result = rt.feed_parser.validate_batch(
                     payload,
                     baseline_slots=baseline,
                     existing_seq_by_slot=existing_seq,
+                    zombie_screen=rt.stream_guard.screen_events,
+                    staleness_verdict=verdict,
                 )
                 self._send_json(HTTPStatus.OK, result.to_dict())
                 return
@@ -141,24 +157,11 @@ class ClinicSlotRequestHandler(BaseHTTPRequestHandler):
                 payload = rt.feed_parser.build_payload(body)
                 expected_gen = body.get("expected_active_gen")
                 actor = str(body.get("actor", "http-publisher"))
-                ptr = rt.gen_switcher.get_active_pointer()
-                baseline = rt.shard_index.load_generation_slots(
-                    ptr.generation_id,
-                    include_inactive=True,
-                )
-                existing_seq = {slot.slot_id: slot.event_seq for slot in baseline}
-                validation = rt.feed_parser.validate_batch(
+                validation, gen_rec, receipt = publish_feed_with_guards(
+                    rt,
                     payload,
-                    baseline_slots=baseline,
-                    existing_seq_by_slot=existing_seq,
-                )
-                merged = rt.feed_parser.merge_into_baseline(baseline, validation)
-                gen_rec, receipt = rt.gen_switcher.publish_generation(
-                    slots=merged,
-                    source_batch_id=payload.feed_batch_id,
-                    expected_active_gen=str(expected_gen) if expected_gen else None,
                     actor=actor,
-                    notes=f"HTTP publish {payload.feed_batch_id}",
+                    expected_active_gen=str(expected_gen) if expected_gen else None,
                 )
                 self._send_json(
                     HTTPStatus.OK,
@@ -204,6 +207,16 @@ class ClinicSlotRequestHandler(BaseHTTPRequestHandler):
             )
         except GenerationNotFoundError as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+        except StaleFeedError as exc:
+            self._send_json(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                {
+                    "error": str(exc),
+                    "reason_code": exc.reason_code,
+                    "batch_age_seconds": exc.batch_age_seconds,
+                    "generation_advanced": False,
+                },
+            )
         except (KeyError, ValueError, json.JSONDecodeError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except Exception as exc:

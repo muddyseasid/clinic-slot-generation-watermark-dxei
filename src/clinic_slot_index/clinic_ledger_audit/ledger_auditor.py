@@ -39,6 +39,49 @@ def detect_ghost_postings(
     return [row["slot_id"] for row in rows]
 
 
+def detect_zombie_revivals(
+    conn: sqlite3.Connection,
+    generation_id: str,
+) -> list[tuple[str, int, int]]:
+    """Detect bookable slots whose event_seq is at or below a terminal watermark.
+
+    A slot in the active generation that is ACTIVE/bookable but carries an
+    event_seq no greater than a retained terminal (revoke/reap) watermark has
+    been illegally resurrected by a late low-seq packet. Returns rows of
+    (slot_id, active_event_seq, terminal_event_seq).
+    """
+    rows = conn.execute(
+        """
+        SELECT s.slot_id AS slot_id,
+               s.event_seq AS active_event_seq,
+               w.terminal_event_seq AS terminal_event_seq
+        FROM slot_records AS s
+        JOIN slot_seq_watermarks AS w ON s.slot_id = w.slot_id
+        WHERE s.generation_id = ?
+          AND s.status = 'ACTIVE'
+          AND s.event_seq <= w.terminal_event_seq
+        ORDER BY s.slot_id ASC
+        """,
+        (generation_id,),
+    ).fetchall()
+    return [
+        (row["slot_id"], int(row["active_event_seq"]), int(row["terminal_event_seq"]))
+        for row in rows
+    ]
+
+
+def count_terminal_watermarks(conn: sqlite3.Connection) -> int:
+    """Return the number of retained anti-resurrection terminal watermarks."""
+    row = conn.execute("SELECT COUNT(*) AS cnt FROM slot_seq_watermarks").fetchone()
+    return int(row["cnt"]) if row else 0
+
+
+def count_stream_high_watermarks(conn: sqlite3.Connection) -> int:
+    """Return the number of tracked upstream source-system high-water marks."""
+    row = conn.execute("SELECT COUNT(*) AS cnt FROM stream_seq_high_watermarks").fetchone()
+    return int(row["cnt"]) if row else 0
+
+
 def detect_active_overlaps(
     conn: sqlite3.Connection,
     generation_id: str,

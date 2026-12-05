@@ -20,6 +20,7 @@ from clinic_slot_index.stale_slot_reaper import (
     ReaperRequest,
     StaleSlotReaperService,
 )
+from clinic_slot_index.stream_seq_guard import StreamSeqGuardService
 
 SAMPLE_DIR = Path(__file__).resolve().parents[1] / "sample_data"
 
@@ -33,9 +34,12 @@ class TestClinicLedgerAudit(unittest.TestCase):
         self.parser = ScheduleFeedParserService()
         self.shards = DeviceShardIndexService(self.db)
         self.switcher = SlotGenerationSwitcherService(self.db, self.shards)
-        self.outage = OutageRevokeControllerService(self.db, self.shards, self.switcher)
-        self.reaper = StaleSlotReaperService(self.db, self.shards, self.switcher)
-        self.auditor = ClinicLedgerAuditService(self.db, self.switcher)
+        self.guard = StreamSeqGuardService(self.db)
+        self.outage = OutageRevokeControllerService(self.db, self.shards, self.switcher, self.guard)
+        self.reaper = StaleSlotReaperService(
+            self.db, self.shards, self.switcher, stream_guard=self.guard
+        )
+        self.auditor = ClinicLedgerAuditService(self.db, self.switcher, self.guard)
         payload = self.parser.load_batch_file(SAMPLE_DIR / "clinic_shift_feed_normal.json")
         self.slots = self.parser.validate_batch(payload).accepted_slots
         self.switcher.publish_generation(self.slots, source_batch_id="seed-normal")
@@ -127,6 +131,41 @@ class TestClinicLedgerAudit(unittest.TestCase):
         self.assertGreaterEqual(len(report.overlap_pairs), 1)
         codes = {f.check_code for f in report.findings}
         self.assertIn("ACTIVE_INTERVAL_OVERLAP", codes)
+
+    def test_detects_resurrected_zombie_against_terminal_watermark(self) -> None:
+        """An ACTIVE slot at/below a terminal watermark triggers ZOMBIE_SLOT_REVIVED."""
+        self.outage.revoke_device_outage(
+            OutageRevocationRequest(
+                outage_ticket_id="MAINT-ZOMBIE-AUDIT",
+                campus_id="NORTH",
+                device_id="MRI-N02",
+                service_date="2026-06-15",
+                window_start_min=540,
+                window_end_min=630,
+                reason_code="COIL_FAULT",
+            )
+        )
+        # Baseline: revoke records the terminal watermark and audit stays clean.
+        clean_report = self.auditor.run_audit()
+        self.assertTrue(clean_report.passed)
+        self.assertGreaterEqual(clean_report.terminal_watermark_count, 2)
+        active_gen = clean_report.generation_id
+
+        # Simulate a late low-seq packet that resurrected a revoked slot into ACTIVE.
+        with self.db.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE slot_records
+                SET status = 'ACTIVE', event_seq = 5
+                WHERE generation_id = ? AND slot_id = 'NORTH-MRI02-20260615-0900'
+                """,
+                (active_gen,),
+            )
+        report = self.auditor.run_audit()
+        self.assertFalse(report.passed)
+        self.assertIn("NORTH-MRI02-20260615-0900", report.zombie_slot_ids)
+        codes = {f.check_code for f in report.findings}
+        self.assertIn("ZOMBIE_SLOT_REVIVED", codes)
 
     def test_atomic_json_snapshot_export_writes_verified_file(self) -> None:
         """export_release_snapshot atomically writes valid JSON with snapshot_digest and leaves no temp files."""

@@ -60,6 +60,9 @@ class LedgerAuditReport:
     findings: tuple[AuditFinding, ...]
     report_digest: str
     audited_at: str
+    zombie_slot_ids: tuple[str, ...] = ()
+    terminal_watermark_count: int = 0
+    stream_high_watermark_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -69,6 +72,9 @@ class LedgerAuditReport:
             "lineage_chain": list(self.lineage_chain),
             "conservation": self.conservation.to_dict(),
             "ghost_slot_ids": list(self.ghost_slot_ids),
+            "zombie_slot_ids": list(self.zombie_slot_ids),
+            "terminal_watermark_count": self.terminal_watermark_count,
+            "stream_high_watermark_count": self.stream_high_watermark_count,
             "overlap_pairs": [list(pair) for pair in self.overlap_pairs],
             "digest_verified": self.digest_verified,
             "passed": self.passed,

@@ -67,6 +67,8 @@ class ClinicShardConfig:
     retain_tombstone_generations: int
     default_cutoff_date: str
     default_cutoff_minute: int
+    stale_feed_tolerance_seconds: int
+    max_slot_watermarks: int
     default_db_path: str
 
     def resolve_time_band(self, start_min: int) -> str:
@@ -97,6 +99,7 @@ def load_shard_config(config_path: str | Path | None = None) -> ClinicShardConfi
     weights = {str(k): float(v) for k, v in raw["ranking_weights"].items()}
     bm25 = raw["bm25"]
     reaper = raw["reaper"]
+    stream_guard = raw.get("stream_guard", {})
     return ClinicShardConfig(
         service_name=str(raw["service_name"]),
         schema_version=str(raw["schema_version"]),
@@ -111,6 +114,8 @@ def load_shard_config(config_path: str | Path | None = None) -> ClinicShardConfi
         retain_tombstone_generations=int(reaper["retain_tombstone_generations"]),
         default_cutoff_date=str(reaper["default_cutoff_date"]),
         default_cutoff_minute=int(reaper["default_cutoff_minute"]),
+        stale_feed_tolerance_seconds=int(stream_guard.get("stale_feed_tolerance_seconds", 86400)),
+        max_slot_watermarks=int(stream_guard.get("max_slot_watermarks", 50000)),
         default_db_path=str(raw["default_db_path"]),
     )
 
@@ -218,6 +223,28 @@ CREATE TABLE IF NOT EXISTS audit_events (
     actor TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS slot_seq_watermarks (
+    slot_id TEXT PRIMARY KEY,
+    terminal_event_seq INTEGER NOT NULL,
+    terminal_status TEXT NOT NULL,
+    terminal_reason TEXT NOT NULL,
+    source_batch_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_slot_watermarks_seq
+    ON slot_seq_watermarks (terminal_event_seq);
+
+CREATE TABLE IF NOT EXISTS stream_seq_high_watermarks (
+    source_system TEXT PRIMARY KEY,
+    high_event_seq INTEGER NOT NULL,
+    last_event_id TEXT NOT NULL,
+    last_batch_id TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 """
 

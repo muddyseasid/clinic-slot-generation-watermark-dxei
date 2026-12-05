@@ -25,6 +25,7 @@ from clinic_slot_index.stale_slot_reaper import (
     ReaperRequest,
     StaleSlotReaperService,
 )
+from clinic_slot_index.stream_seq_guard import StreamSeqGuardService
 
 SAMPLE_DIR = Path(__file__).resolve().parents[1] / "sample_data"
 
@@ -39,8 +40,13 @@ class TestStaleSlotReaper(unittest.TestCase):
         self.shards = DeviceShardIndexService(self.db)
         self.switcher = SlotGenerationSwitcherService(self.db, self.shards)
         self.planner = ExamQueryPlannerService(self.shards, self.switcher)
-        self.outage = OutageRevokeControllerService(self.db, self.shards, self.switcher)
-        self.reaper = StaleSlotReaperService(self.db, self.shards, self.switcher)
+        self.guard = StreamSeqGuardService(self.db)
+        self.outage = OutageRevokeControllerService(
+            self.db, self.shards, self.switcher, self.guard
+        )
+        self.reaper = StaleSlotReaperService(
+            self.db, self.shards, self.switcher, stream_guard=self.guard
+        )
         payload = self.parser.load_batch_file(SAMPLE_DIR / "clinic_shift_feed_normal.json")
         self.slots = self.parser.validate_batch(payload).accepted_slots
         self.switcher.publish_generation(self.slots, source_batch_id="seed-normal")
@@ -117,6 +123,33 @@ class TestStaleSlotReaper(unittest.TestCase):
         self.assertIn("EAST-CT04-20260615-1330", hit_ids)
         self.assertIn("SOUTH-CT02-20260615-1000", hit_ids)
         self.assertNotIn("NORTH-CT01-20260615-0800", hit_ids)
+
+    def test_compaction_retains_terminal_watermarks_against_resurrection(self) -> None:
+        """Physically purged slots keep terminal watermarks so late packets cannot revive them."""
+        self.outage.revoke_device_outage(
+            OutageRevocationRequest(
+                outage_ticket_id="MAINT-REAP-WM",
+                campus_id="NORTH",
+                device_id="MRI-N02",
+                service_date="2026-06-15",
+                window_start_min=540,
+                window_end_min=630,
+                reason_code="COOLING_REPAIR",
+            )
+        )
+        self.reaper.reap_and_compact(
+            ReaperRequest(cutoff_date="2026-06-15", cutoff_minute=630, purge_tombstones=True)
+        )
+        watermarks = self.guard.load_terminal_watermarks()
+        # Both revoked MRI-N02 slots were purged but their anti-resurrection anchors remain.
+        self.assertEqual(
+            watermarks.get("NORTH-MRI02-20260615-0900"),
+            12,
+        )
+        self.assertEqual(
+            watermarks.get("NORTH-MRI02-20260615-0945"),
+            13,
+        )
 
     def test_invalid_cutoff_parameters_rejected(self) -> None:
         """Invalid date string or cutoff_minute > 1440 raises ValueError."""

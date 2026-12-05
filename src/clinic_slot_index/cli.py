@@ -25,11 +25,12 @@ from clinic_slot_index.schedule_feed_parser.service import ScheduleFeedParserSer
 from clinic_slot_index.slot_gen_switcher.service import SlotGenerationSwitcherService
 from clinic_slot_index.stale_slot_reaper.contracts import ReaperRequest
 from clinic_slot_index.stale_slot_reaper.service import StaleSlotReaperService
+from clinic_slot_index.stream_seq_guard import StaleFeedError, StreamSeqGuardService
 
 
 @dataclasses.dataclass
 class ClinicIndexRuntime:
-    """Wired service graph across M1..M7 backed by one SQLite WAL database."""
+    """Wired service graph across M1..M8 backed by one SQLite WAL database."""
 
     db: SlotWalDatabase
     config: ClinicShardConfig
@@ -40,22 +41,26 @@ class ClinicIndexRuntime:
     outage_ctrl: OutageRevokeControllerService
     slot_reaper: StaleSlotReaperService
     ledger_audit: ClinicLedgerAuditService
+    stream_guard: StreamSeqGuardService
 
 
 def build_runtime(
     db_path: str | Path,
     config_path: str | Path | None = None,
 ) -> ClinicIndexRuntime:
-    """Assemble all seven clinic slot indexing domain services."""
+    """Assemble all clinic slot indexing domain services."""
     cfg = load_shard_config(config_path)
     db = SlotWalDatabase(db_path)
     feed_parser = ScheduleFeedParserService(cfg)
     shard_index = DeviceShardIndexService(db, cfg)
     gen_switcher = SlotGenerationSwitcherService(db, shard_index)
     query_planner = ExamQueryPlannerService(shard_index, gen_switcher, cfg)
-    outage_ctrl = OutageRevokeControllerService(db, shard_index, gen_switcher)
-    slot_reaper = StaleSlotReaperService(db, shard_index, gen_switcher, cfg)
-    ledger_audit = ClinicLedgerAuditService(db, gen_switcher)
+    stream_guard = StreamSeqGuardService(db, cfg)
+    outage_ctrl = OutageRevokeControllerService(db, shard_index, gen_switcher, stream_guard)
+    slot_reaper = StaleSlotReaperService(
+        db, shard_index, gen_switcher, cfg, stream_guard
+    )
+    ledger_audit = ClinicLedgerAuditService(db, gen_switcher, stream_guard)
     return ClinicIndexRuntime(
         db=db,
         config=cfg,
@@ -66,11 +71,88 @@ def build_runtime(
         outage_ctrl=outage_ctrl,
         slot_reaper=slot_reaper,
         ledger_audit=ledger_audit,
+        stream_guard=stream_guard,
     )
 
 
 def _sample_data_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "sample_data"
+
+
+def publish_feed_with_guards(
+    rt: ClinicIndexRuntime,
+    payload,
+    actor: str = "index-publisher",
+    expected_active_gen: str | None = None,
+):
+    """Validate and publish a feed batch under M8 staleness and zombie guards.
+
+    Pipeline order matters:
+      1. Staleness verdict (tolerance window + stream high-water mark). A stale
+         batch raises StaleFeedError before any generation is staged, so the
+         pointer never advances for an invalid packet.
+      2. Zombie screening against retained terminal sequence watermarks.
+      3. Normal M1 validation / overlap checks, merge onto the active baseline.
+      4. CAS publish, then monotonic stream high-water mark advancement.
+    """
+    raw_events = [evt for evt in payload.events if isinstance(evt, dict)]
+    parsed_events, _parse_rejected = parse_feed_events_for_guard(raw_events)
+    max_seq = max((evt.event_seq for evt in parsed_events), default=None)
+
+    verdict = rt.stream_guard.assert_batch_fresh(
+        source_system=payload.source_system,
+        emitted_at_raw=payload.emitted_at,
+        max_incoming_event_seq=max_seq,
+    )
+
+    ptr = rt.gen_switcher.get_active_pointer()
+    baseline = rt.shard_index.load_generation_slots(ptr.generation_id, include_inactive=True)
+    existing_seq = {slot.slot_id: slot.event_seq for slot in baseline}
+    validation = rt.feed_parser.validate_batch(
+        payload,
+        baseline_slots=baseline,
+        existing_seq_by_slot=existing_seq,
+        zombie_screen=rt.stream_guard.screen_events,
+        staleness_verdict=verdict,
+    )
+
+    # A stale verdict short-circuits inside validate_batch; never publish.
+    if validation.stale_batch:
+        raise StaleFeedError(
+            reason_code=validation.stale_reason or "STALE_FEED",
+            detail="Feed batch intercepted as stale; no generation advanced",
+            batch_age_seconds=validation.batch_age_seconds,
+        )
+
+    merged = rt.feed_parser.merge_into_baseline(baseline, validation)
+    gen_rec, receipt = rt.gen_switcher.publish_generation(
+        slots=merged,
+        source_batch_id=payload.feed_batch_id,
+        expected_active_gen=expected_active_gen,
+        actor=actor,
+        notes=f"Published guarded batch {payload.feed_batch_id}",
+    )
+
+    if max_seq is not None:
+        last_event_id = max(
+            (evt.get("event_id", "") for evt in raw_events),
+            default="",
+        )
+        rt.stream_guard.record_stream_high_watermark(
+            source_system=payload.source_system,
+            max_event_seq=max_seq,
+            last_event_id=str(last_event_id),
+            batch_id=payload.feed_batch_id,
+            generation_id=receipt.active_generation_id,
+        )
+    return validation, gen_rec, receipt
+
+
+def parse_feed_events_for_guard(raw_events):
+    """Thin wrapper over M1 raw parsing reused by the guarded publish pipeline."""
+    from clinic_slot_index.schedule_feed_parser.interval_validator import parse_raw_events
+
+    return parse_raw_events(raw_events)
 
 
 def run_demo_scenario(
@@ -256,21 +338,11 @@ def dispatch_cli(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
     if args.command == "publish":
         payload = rt.feed_parser.load_batch_file(args.feed)
-        ptr = rt.gen_switcher.get_active_pointer()
-        baseline = rt.shard_index.load_generation_slots(ptr.generation_id, include_inactive=True)
-        existing_seq = {slot.slot_id: slot.event_seq for slot in baseline}
-        validation = rt.feed_parser.validate_batch(
+        validation, gen_rec, receipt = publish_feed_with_guards(
+            rt,
             payload,
-            baseline_slots=baseline,
-            existing_seq_by_slot=existing_seq,
-        )
-        merged = rt.feed_parser.merge_into_baseline(baseline, validation)
-        gen_rec, receipt = rt.gen_switcher.publish_generation(
-            slots=merged,
-            source_batch_id=payload.feed_batch_id,
-            expected_active_gen=args.expected_gen,
             actor=args.actor,
-            notes=f"Published incremental batch {payload.feed_batch_id}",
+            expected_active_gen=args.expected_gen,
         )
         return {
             "validation": validation.to_dict(),
@@ -315,7 +387,23 @@ def dispatch_cli(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Main CLI entrypoint writing JSON output to stdout."""
-    result = dispatch_cli(argv)
+    try:
+        result = dispatch_cli(argv)
+    except StaleFeedError as exc:
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "error": str(exc),
+                    "reason_code": exc.reason_code,
+                    "batch_age_seconds": exc.batch_age_seconds,
+                    "generation_advanced": False,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n"
+        )
+        return 2
     sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     return 0
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 
 from clinic_slot_index.core.slot_wal_db import SlotWalDatabase
@@ -18,7 +19,12 @@ from clinic_slot_index.outage_revoke_ctrl.revoke_controller import (
     row_to_voucher,
     validate_outage_request,
 )
+from clinic_slot_index.schedule_feed_parser.contracts import (
+    NormalizedSlotRecord,
+    SlotStatus,
+)
 from clinic_slot_index.slot_gen_switcher.service import SlotGenerationSwitcherService
+from clinic_slot_index.stream_seq_guard.service import StreamSeqGuardService
 
 
 class OutageRevokeControllerService:
@@ -29,10 +35,12 @@ class OutageRevokeControllerService:
         db: SlotWalDatabase,
         shard_service: DeviceShardIndexService,
         gen_switcher: SlotGenerationSwitcherService,
+        stream_guard: StreamSeqGuardService | None = None,
     ) -> None:
         self.db = db
         self.shard_service = shard_service
         self.gen_switcher = gen_switcher
+        self.stream_guard = stream_guard
 
     def find_voucher_by_ticket(self, outage_ticket_id: str) -> OutageRevocationVoucher | None:
         """Look up an existing voucher by outage ticket ID for idempotent replay."""
@@ -80,6 +88,12 @@ class OutageRevokeControllerService:
             )
             from_gen = receipt.previous_generation_id
             to_gen = receipt.active_generation_id
+            self._record_revocation_watermarks(
+                updated_slots=updated_slots,
+                affected_ids=affected_ids,
+                req=req,
+                to_gen=to_gen,
+            )
         else:
             active_meta = self.gen_switcher.get_generation(pointer.generation_id)
             target_gen = req.rollback_target_gen or active_meta.parent_gen_id
@@ -103,6 +117,23 @@ class OutageRevokeControllerService:
             )
             from_gen = receipt.previous_generation_id
             to_gen = receipt.active_generation_id
+            # A rollback removes slots present before but absent from the clean target;
+            # retain terminal watermarks so those slots cannot be resurrected either.
+            target_ids = {slot.slot_id for slot in target_slots}
+            rolled_back_dead = [
+                slot
+                for slot in current_slots
+                if slot.slot_id not in target_ids and slot.status == SlotStatus.ACTIVE
+            ]
+            self._record_revocation_watermarks(
+                updated_slots=[
+                    dataclasses.replace(slot, status=SlotStatus.REVOKED)
+                    for slot in rolled_back_dead
+                ],
+                affected_ids=[slot.slot_id for slot in rolled_back_dead],
+                req=req,
+                to_gen=to_gen,
+            )
 
         voucher = build_signed_voucher(
             req=req,
@@ -113,6 +144,29 @@ class OutageRevokeControllerService:
         )
         self._persist_voucher(voucher, req.operator_id)
         return voucher
+
+    def _record_revocation_watermarks(
+        self,
+        updated_slots,
+        affected_ids: list[str],
+        req: OutageRevocationRequest,
+        to_gen: str,
+    ) -> None:
+        """Persist terminal sequence watermarks for every slot killed by the outage."""
+        if self.stream_guard is None or not affected_ids:
+            return
+        affected_set = set(affected_ids)
+        dead_slots = [
+            slot
+            for slot in updated_slots
+            if slot.slot_id in affected_set and slot.status == SlotStatus.REVOKED
+        ]
+        self.stream_guard.record_terminal_slots(
+            dead_slots=dead_slots,
+            terminal_reason=f"OUTAGE:{req.reason_code}",
+            source_batch_id=req.outage_ticket_id,
+            generation_id=to_gen,
+        )
 
     def _persist_voucher(self, voucher: OutageRevocationVoucher, actor: str) -> None:
         with self.db.write_tx() as conn:

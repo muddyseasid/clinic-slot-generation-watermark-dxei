@@ -12,6 +12,8 @@
 | `shard_postings` | `(generation_id, shard_key, term, slot_id)` | 仅包含 `ACTIVE` 且余号 `> 0` 的分片倒排 BM25 词项权重 |
 | `shard_signatures` | `(generation_id, shard_key)` | 每个物理分片的槽位数、墓碑数、倒排数与 SHA-256 签名 `shard_digest` |
 | `outage_vouchers` | `voucher_id` | 设备检修撤号凭单，按 `outage_ticket_id` 保证防重放幂等 |
+| `slot_seq_watermarks` | `slot_id` | 撤号/清理号源的终端序号水位 `terminal_event_seq`（有界，超容量按最旧序号淘汰），迟到低/等序号更新据此拒绝复活 |
+| `stream_seq_high_watermarks` | `source_system` | 每个上游源的流级最大 `event_seq` 高水位，单调推进；陈旧补包据此整包拦截且不推进世代 |
 | `audit_events` | `event_pk` | 世代暂存、切换、回滚、撤号与快照导出的结构化操作审计日志 |
 
 ## 2. 分片路由规则
@@ -33,6 +35,10 @@
 4. **号源守恒平衡**：`index_generations.slot_count == active_slot_count + revoked_slot_count + expired_or_tombstoned_slots`，且物理压缩移除的墓碑与过期号源计入 `reaped_slot_count`。
 5. **批不变检索**：对同一活跃世代，`query_batch([q1, q2, ...])` 中每条查询的排序结果与分数必须与单独执行 `query_one(qi)` 完全一致。
 6. **原子快照导出**：释放快照经同目录临时文件写入、`os.fsync` 落盘后 `os.replace` 替换目标路径，避免半写 JSON 损坏。
+7. **死号零复活（终端序号水位）**：经检修撤号（M5）或过期/墓碑清理（M6）的号源，其 `event_seq` 写入 `slot_seq_watermarks` 终端水位；此后任何 `event_seq <= terminal_event_seq` 的迟到 UPSERT/UPDATE 必须以 `ZOMBIE_SLOT_BLOCKED` 拒绝，物理清理后水位仍保留，死号不得重新进入倒排。对死号的 DELETE 视为幂等放行。
+8. **陈旧补包拦截且不推进无效世代**：补包 `emitted_at` 早于到达时刻超过 `stale_feed_tolerance_seconds`，或整包最大 `event_seq` 低于该 `source_system` 的流级高水位时，整包拦截（`STALE_FEED_OUTSIDE_TOLERANCE_WINDOW` / `STALE_FEED_BELOW_STREAM_HIGH_WATERMARK`），不暂存、不晋升任何世代；仅当序号严格增大时才推进流级高水位。
+9. **有界水位降级**：终端水位不永久留存全量序号历史，表规模受 `max_slot_watermarks` 硬顶约束；超限时按最低 `terminal_event_seq`（最旧排班周期）优先淘汰，作为防止分片检索内存失控的显式降级路径。
+10. **零僵尸审计**：活跃世代中任何处于 `ACTIVE` 但 `event_seq <=` 终端水位的号源必须被审计核出为 `ZOMBIE_SLOT_REVIVED`，与零幽灵倒排共同保证查号入口持续零僵尸。
 
 ## 4. 命令行与 HTTP 接口映射
 

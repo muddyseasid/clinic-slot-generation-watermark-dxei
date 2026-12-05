@@ -28,5 +28,9 @@
     "default_cutoff_date": "2026-06-15",
     "default_cutoff_minute": 540
   },
+  "stream_guard": {
+    "stale_feed_tolerance_seconds": 86400,
+    "max_slot_watermarks": 50000
+  },
   "default_db_path": "/tmp/clinic_slot_index.db"
 }

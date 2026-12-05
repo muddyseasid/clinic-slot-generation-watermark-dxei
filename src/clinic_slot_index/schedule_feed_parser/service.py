@@ -38,11 +38,13 @@ class ScheduleFeedParserService:
         events = raw.get("events", [])
         if not isinstance(events, list):
             raise ValueError("Feed payload 'events' field must be a list")
+        emitted_raw = raw.get("emitted_at")
         return FeedBatchPayload(
             feed_batch_id=str(raw.get("feed_batch_id", "feed_unnamed")).strip() or "feed_unnamed",
             source_system=str(raw.get("source_system", "UNKNOWN")).strip() or "UNKNOWN",
             service_date=str(raw.get("service_date", "")).strip(),
             events=tuple(events),
+            emitted_at=str(emitted_raw).strip() if emitted_raw else None,
         )
 
     def validate_batch(
@@ -50,9 +52,39 @@ class ScheduleFeedParserService:
         payload: FeedBatchPayload,
         baseline_slots: Iterable[NormalizedSlotRecord] = (),
         existing_seq_by_slot: dict[str, int] | None = None,
+        zombie_screen=None,
+        staleness_verdict=None,
     ) -> FeedValidationResult:
-        """Parse, deduplicate by monotonic seq, validate fields, and block overlaps."""
+        """Parse, deduplicate by monotonic seq, validate fields, and block overlaps.
+
+        ``zombie_screen`` is an optional callable taking the parsed raw events and
+        returning ``(surviving_events, blocked_records)``; it is backed by the M8
+        terminal sequence watermarks so revoked/reaped slots cannot be resurrected.
+
+        ``staleness_verdict`` is an optional M8 StalenessVerdict. When stale, the
+        whole batch is short-circuited: no slots are accepted and no generation can
+        be advanced.
+        """
+        if staleness_verdict is not None and staleness_verdict.is_stale:
+            return FeedValidationResult(
+                feed_batch_id=payload.feed_batch_id,
+                total_events=len(payload.events),
+                accepted_slots=(),
+                deleted_slot_ids=(),
+                superseded_event_ids=(),
+                rejected_records=(),
+                zombie_blocked_records=(),
+                stale_batch=True,
+                stale_reason=staleness_verdict.reason_code,
+                batch_age_seconds=staleness_verdict.batch_age_seconds,
+            )
+
         parsed_events, rejected = parse_raw_events(payload.events)
+
+        zombie_blocked: list[RejectedFeedRecord] = []
+        if zombie_screen is not None:
+            parsed_events, zombie_blocked = zombie_screen(parsed_events)
+
         winners, superseded_ids, seq_rejected = collapse_by_monotonic_seq(
             parsed_events,
             existing_seq_by_slot=existing_seq_by_slot,
@@ -94,6 +126,9 @@ class ScheduleFeedParserService:
             deleted_slot_ids=tuple(sorted(deleted_slot_ids)),
             superseded_event_ids=tuple(superseded_ids),
             rejected_records=tuple(rejected),
+            zombie_blocked_records=tuple(
+                sorted(zombie_blocked, key=lambda item: (item.slot_id, item.event_id))
+            ),
         )
 
     def merge_into_baseline(
